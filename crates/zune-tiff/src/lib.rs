@@ -90,7 +90,7 @@ extern crate alloc;
 
 pub use zune_core;
 
-pub use crate::decoder::TiffDecoder;
+pub use crate::decoder::{ScanlineDecodeSession, TiffDecoder};
 pub use crate::encoder::TiffEncoder;
 pub use crate::enums::{Alpha, Compression, Photometric, Predictor, SampleFormat};
 pub use crate::errors::{TiffDecoderErrors, TiffEncoderErrors};
