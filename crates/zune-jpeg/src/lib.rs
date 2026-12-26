@@ -188,8 +188,10 @@
 //! are rounded up; component-specific IDCT sizes account for chroma subsampling.
 //! [`JpegDecoder`] retains reduced planes across incremental retries and publishes
 //! converted pixels only after reconstruction completes. Coded metadata,
-//! raw-plane, and scanline geometry are unchanged. Changing scale,
+//! raw-plane, and `scanline_output()` geometry are unchanged. Changing scale,
 //! options, or output paths discards cached scaled state and restarts decoding.
+//! [`JpegDecoder::scaled_scanline_output`] returns the same reduced image row by
+//! row without holding its planes in memory.
 //!
 //! ## Incremental input
 //!

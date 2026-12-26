@@ -16,7 +16,9 @@ use zune_core::bytestream::ZByteReaderTrait;
 use crate::alloc_util::{
     check_array_layout, try_push, try_vec_filled, try_vec_with_capacity
 };
-use crate::decoder::{IDCTPtr, McuDecodeOutput, MAX_COMPONENTS};
+use crate::cancel::Debounced;
+use crate::components::Components;
+use crate::decoder::{IDCTPtr, McuDecodeOutput, ScanlineDecodeSession, MAX_COMPONENTS};
 use crate::errors::DecodeErrors;
 use crate::idct::scalar::{
     idct_scaled_10x10, idct_scaled_12x12, idct_scaled_14x14, idct_scaled_1x1, idct_scaled_2x2,
@@ -103,7 +105,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 self.clear_scan_checkpoints();
                 Box::new(ScaledDecodeState {
                     scale,
-                    output: ScaledOutput::new(self, scale)?,
+                    output: ScaledOutput::new(self, scale, ScaledStorage::Frame)?,
                     complete: false
                 })
             }
@@ -122,6 +124,32 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         self.progressive_displayed_scans = 0;
         self.scaled_output = Some(state);
         result
+    }
+
+    /// Begin an exclusive scanline output session of the reduced image.
+    ///
+    /// The rows equal those of [`Self::decode_scaled_into`], but the session keeps only the
+    /// reduced samples of one MCU stripe instead of the whole frame. Progressive and multi-scan
+    /// images still buffer their full-size coefficients first.
+    ///
+    /// The session reports the dimensions given by [`Self::scaled_dimensions`], and otherwise
+    /// behaves like the one from [`Self::scanline_output`]. Recreating it with the same scale
+    /// after input suspension continues the sequence. Another scale restarts it.
+    ///
+    /// Component sampling ratios that are not whole numbers vertically, such as 3:2, are
+    /// rejected when the session starts.
+    pub fn scaled_scanline_output(&mut self, scale: JpegScale) -> ScanlineDecodeSession<'_, T> {
+        self.scanline_session(Some(scale))
+    }
+
+    /// Storage for the MCU stripes of a reduced scanline session.
+    pub(crate) fn scaled_stripe_output(
+        &self, scale: JpegScale
+    ) -> Result<Box<ScaledOutput>, DecodeErrors> {
+        self.ensure_scaled_encoding()?;
+        self.scaled_output_buffer_size(scale)
+            .ok_or(Self::SCALED_OUTPUT_SIZE_ERROR)?;
+        ScaledOutput::new(self, scale, ScaledStorage::Stripe).map(Box::new)
     }
 
     pub(crate) const SCALED_OUTPUT_SIZE_ERROR: DecodeErrors =
@@ -144,9 +172,25 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
     }
 }
 
+/// How many rows of the reduced planes a [`ScaledOutput`] holds.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScaledStorage {
+    /// Every row of the frame.
+    Frame,
+    /// The rows of one MCU stripe, and the last row of the stripe above it.
+    Stripe
+}
+
 pub(crate) struct ScaledOutput {
-    width:  usize,
-    planes: Vec<ScaledPlane>
+    width:           usize,
+    height:          usize,
+    /// Output rows covered by one MCU stripe.
+    rows_per_stripe: usize,
+    /// Number of MCU stripes in the frame.
+    stripes:         usize,
+    /// Output rows at the end of a stripe that interpolate with the stripe below.
+    delayed_rows:    usize,
+    planes:          Vec<ScaledPlane>
 }
 
 enum ScaledTransform {
@@ -170,6 +214,12 @@ struct ScaledPlane {
     vertical_expand:   usize,
     fancy:             bool,
     transform:         ScaledTransform,
+    /// Rows of the plane in one MCU stripe.
+    stripe_rows:       usize,
+    /// Rows of `samples` in front of the row `first_row`.
+    carried_rows:      usize,
+    /// Row of the plane that follows the carried rows in `samples`.
+    first_row:         usize,
     samples:           Vec<i16>
 }
 
@@ -182,8 +232,9 @@ fn scaled_plane_sample_count(stride: usize, rows: usize) -> Result<usize, Decode
 }
 
 impl ScaledOutput {
-    fn new<T: ZByteReaderTrait>(
-        decoder: &JpegDecoder<T>, scale: JpegScale
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn new<T: ZByteReaderTrait>(
+        decoder: &JpegDecoder<T>, scale: JpegScale, storage: ScaledStorage
     ) -> Result<Self, DecodeErrors> {
         let width = usize::from(decoder.info.width);
         let height = usize::from(decoder.info.height);
@@ -193,29 +244,41 @@ impl ScaledOutput {
             ));
         }
         let minimum = 8 * scale.numerator() / scale.denominator();
+        // The blocks of a lone component are in raster order whatever its sampling factors are,
+        // so an MCU stripe is one row of blocks.
+        let sampling = |component: &Components| {
+            if decoder.components.len() == 1 {
+                (1, 1)
+            } else {
+                (component.horizontal_sample, component.vertical_sample)
+            }
+        };
         let h_max = decoder
             .components
             .iter()
-            .map(|c| c.horizontal_sample)
+            .map(|c| sampling(c).0)
             .max()
             .ok_or(DecodeErrors::FormatStatic("scaled image has no components"))?;
         let v_max = decoder
             .components
             .iter()
-            .map(|c| c.vertical_sample)
+            .map(|c| sampling(c).1)
             .max()
             .ok_or(DecodeErrors::FormatStatic("scaled image has no components"))?;
+        let stripes = height.div_ceil(v_max * 8);
+        let mut delayed_rows = 0;
         let mut planes = try_vec_with_capacity(
             decoder.components.len(),
             "Could not allocate scaled component list"
         )?;
         for component in &decoder.components {
+            let (horizontal_sample, vertical_sample) = sampling(component);
             let mut block_size = minimum;
             // Match native component-size selection: e.g. half-scale 4:2:0
             // reconstructs 4x4 luma and 8x8 chroma, requiring no upsampling.
             while block_size < 8
-                && (h_max * minimum) % (component.horizontal_sample * block_size * 2) == 0
-                && (v_max * minimum) % (component.vertical_sample * block_size * 2) == 0
+                && (h_max * minimum) % (horizontal_sample * block_size * 2) == 0
+                && (v_max * minimum) % (vertical_sample * block_size * 2) == 0
             {
                 block_size *= 2;
             }
@@ -239,28 +302,47 @@ impl ScaledOutput {
             };
             let stride = width
                 .div_ceil(h_max * 8)
-                .checked_mul(component.horizontal_sample)
+                .checked_mul(horizontal_sample)
                 .and_then(|v| v.checked_mul(block_size))
                 .ok_or(DecodeErrors::FormatStatic("scaled component size overflow"))?;
-            let rows = height
-                .div_ceil(v_max * 8)
-                .checked_mul(component.vertical_sample)
-                .and_then(|v| v.checked_mul(block_size))
-                .ok_or(DecodeErrors::FormatStatic("scaled component size overflow"))?;
+            let stripe_rows = vertical_sample * block_size;
+            let vertical_expand = v_max * minimum / stripe_rows;
+            let fancy = minimum > 1;
+            let carried_rows = usize::from(storage == ScaledStorage::Stripe);
+            let rows = match storage {
+                ScaledStorage::Frame => stripes
+                    .checked_mul(stripe_rows)
+                    .ok_or(DecodeErrors::FormatStatic("scaled component size overflow"))?,
+                ScaledStorage::Stripe => {
+                    // Any other ratio maps the output rows of a stripe to rows outside it.
+                    if vertical_expand * stripe_rows != v_max * minimum {
+                        return Err(DecodeErrors::FormatStatic(
+                            "scaled scanline output requires whole vertical sampling ratios"
+                        ));
+                    }
+                    if fancy && vertical_expand == 2 {
+                        delayed_rows = 1;
+                    }
+                    carried_rows + stripe_rows
+                }
+            };
             let length = scaled_plane_sample_count(stride, rows)?;
             let samples =
                 try_vec_filled(length, 128, "Could not allocate scaled component buffer")?;
             try_push(
                 &mut planes,
                 ScaledPlane {
-                    width: (width * component.horizontal_sample * block_size).div_ceil(h_max * 8),
-                    height: (height * component.vertical_sample * block_size).div_ceil(v_max * 8),
+                    width: (width * horizontal_sample * block_size).div_ceil(h_max * 8),
+                    height: (height * vertical_sample * block_size).div_ceil(v_max * 8),
                     stride,
                     block_size,
-                    horizontal_expand: h_max * minimum / (component.horizontal_sample * block_size),
-                    vertical_expand: v_max * minimum / (component.vertical_sample * block_size),
-                    fancy: minimum > 1,
+                    horizontal_expand: h_max * minimum / (horizontal_sample * block_size),
+                    vertical_expand,
+                    fancy,
                     transform,
+                    stripe_rows,
+                    carried_rows,
+                    first_row: 0,
                     samples
                 },
                 "Could not allocate scaled component list"
@@ -268,8 +350,66 @@ impl ScaledOutput {
         }
         Ok(Self {
             width: (width * scale.numerator()).div_ceil(scale.denominator()),
+            height: (height * scale.numerator()).div_ceil(scale.denominator()),
+            rows_per_stripe: v_max * minimum,
+            stripes,
+            delayed_rows,
             planes
         })
+    }
+
+    /// Upper bound of the rows written by one [`Self::pack_stripe`].
+    pub(crate) const fn max_rows_per_stripe(&self) -> usize {
+        self.rows_per_stripe + self.delayed_rows
+    }
+
+    /// Make room for the blocks of MCU stripe `stripe`, which follows the stripe held so far.
+    ///
+    /// Repeating the call for the same stripe keeps the blocks already written, so that a
+    /// suspended stripe can resume.
+    pub(crate) fn begin_stripe(&mut self, stripe: usize) {
+        if stripe >= self.stripes {
+            return;
+        }
+        for plane in &mut self.planes {
+            let first_row = stripe * plane.stripe_rows;
+            if plane.first_row != first_row {
+                let carried = plane.carried_rows * plane.stride;
+                let last_rows = plane.samples.len() - carried;
+                plane.samples.copy_within(last_rows.., 0);
+                plane.samples[carried..].fill(128);
+                plane.first_row = first_row;
+            }
+        }
+    }
+
+    /// Output rows that are final once MCU stripe `stripe` is reconstructed, counted from the
+    /// top of the frame.
+    fn final_rows(&self, stripe: usize) -> usize {
+        if stripe + 1 >= self.stripes {
+            self.height
+        } else {
+            (stripe + 1) * self.rows_per_stripe - self.delayed_rows
+        }
+    }
+
+    /// Write the packed rows that MCU stripe `stripe` completes, and return their number.
+    pub(crate) fn pack_stripe<T: ZByteReaderTrait>(
+        &self, decoder: &JpegDecoder<T>, stripe: usize, output: &mut [u8], stride: usize
+    ) -> Result<usize, DecodeErrors> {
+        let first_row = stripe
+            .checked_sub(1)
+            .map_or(0, |above| self.final_rows(above));
+        let rows = self.final_rows(stripe) - first_row;
+        let output = output
+            .get_mut(..rows * stride)
+            .ok_or(DecodeErrors::FormatStatic(
+                "scaled stripe exceeds its output"
+            ))?;
+        // The decode loop polls for cancellation before every stripe. A stripe cancelled here
+        // would be lost, because the scan checkpoint is already past it.
+        self.pack_rows(decoder, first_row, output, stride, None)?;
+        Ok(rows)
     }
 
     pub(crate) fn write_block(
@@ -283,10 +423,16 @@ impl ScaledOutput {
                 "invalid scaled output component"
             ))?;
         let side = plane.block_size;
-        if x >= plane.stride / side || y >= plane.samples.len() / plane.stride / side {
+        let row = (y * side + plane.carried_rows)
+            .checked_sub(plane.first_row)
+            .filter(|&row| {
+                row >= plane.carried_rows && row + side <= plane.samples.len() / plane.stride
+            })
+            .ok_or(DecodeErrors::FormatStatic("scaled block outside component"))?;
+        if x >= plane.stride / side {
             return Err(DecodeErrors::FormatStatic("scaled block outside component"));
         }
-        let offset = y * side * plane.stride + x * side;
+        let offset = row * plane.stride + x * side;
         let output = &mut plane.samples[offset..];
         match plane.transform {
             ScaledTransform::Dc1x1 => idct_scaled_1x1(coefficients, output, plane.stride),
@@ -325,6 +471,16 @@ impl ScaledOutput {
     fn pack<T: ZByteReaderTrait>(
         &self, decoder: &JpegDecoder<T>, output: &mut [u8]
     ) -> Result<(), DecodeErrors> {
+        let row_bytes = self.width * decoder.options.jpeg_get_out_colorspace().num_components();
+        let mut cancel = decoder.cancel_debounced(self.width.div_ceil(8));
+        self.pack_rows(decoder, 0, output, row_bytes, Some(&mut cancel))
+    }
+
+    /// Fill `output` with packed rows from `first_row` on, `stride` bytes apart.
+    fn pack_rows<T: ZByteReaderTrait>(
+        &self, decoder: &JpegDecoder<T>, first_row: usize, output: &mut [u8], stride: usize,
+        mut cancel: Option<&mut Debounced>
+    ) -> Result<(), DecodeErrors> {
         let padded_width = self
             .width
             .div_ceil(16)
@@ -336,9 +492,9 @@ impl ScaledOutput {
         }
         let output_colorspace = decoder.options.jpeg_get_out_colorspace();
         let row_bytes = self.width * output_colorspace.num_components();
-        let mut cancel = decoder.cancel_debounced(self.width.div_ceil(8));
-        for (y, row) in output.chunks_exact_mut(row_bytes).enumerate() {
-            if cancel.is_cancelled() {
+        for (y, row) in (first_row..).zip(output.chunks_exact_mut(stride)) {
+            let row = &mut row[..row_bytes];
+            if cancel.as_deref_mut().is_some_and(Debounced::is_cancelled) {
                 return Err(DecodeErrors::Cancelled);
             }
             for (plane, samples) in self.planes.iter().zip(rows.iter_mut()) {
@@ -365,7 +521,7 @@ impl ScaledPlane {
     fn fill_row(&self, y: usize, dst: &mut [i16]) {
         let dst_width = dst.len();
         let sy = (y / self.vertical_expand).min(self.height - 1);
-        let src_row = &self.samples[sy * self.stride..][..self.width];
+        let src_row = self.row(sy);
 
         match (self.horizontal_expand, self.vertical_expand) {
             (1, 2) if self.fancy => {
@@ -376,7 +532,7 @@ impl ScaledPlane {
                     source_y + 1
                 })
                 .min(self.height - 1);
-                let adj_row = &self.samples[ay * self.stride..][..self.width];
+                let adj_row = self.row(ay);
                 let bias = if y % 2 == 0 { 1 } else { 2 };
                 let width = dst_width.min(self.width);
                 for x in 0..width {
@@ -420,7 +576,7 @@ impl ScaledPlane {
                     source_y + 1
                 })
                 .min(self.height - 1);
-                let adj_row = &self.samples[ay * self.stride..][..self.width];
+                let adj_row = self.row(ay);
                 if dst_width >= 2 {
                     let c0 = 3 * src_row[0] + adj_row[0];
                     let c1 = 3 * src_row[1] + adj_row[1];
@@ -462,8 +618,14 @@ impl ScaledPlane {
         }
     }
 
+    /// The visible samples of the row `y` of the plane, which `samples` must hold.
+    fn row(&self, y: usize) -> &[i16] {
+        let row = y + self.carried_rows - self.first_row;
+        &self.samples[row * self.stride..][..self.width]
+    }
+
     fn at(&self, x: usize, y: usize) -> i16 {
-        self.samples[y.min(self.height - 1) * self.stride + x.min(self.width - 1)]
+        self.row(y.min(self.height - 1))[x.min(self.width - 1)]
     }
 
     fn sample(&self, x: usize, y: usize) -> i16 {
@@ -528,6 +690,9 @@ mod tests {
                             vertical_expand: ve,
                             fancy,
                             transform: ScaledTransform::Dc1x1,
+                            stripe_rows: src_h,
+                            carried_rows: 0,
+                            first_row: 0,
                             samples
                         };
                         for dst_w in [1, 2, src_w * he, src_w * he + 1] {

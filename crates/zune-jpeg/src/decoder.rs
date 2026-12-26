@@ -19,7 +19,7 @@ use core::num::NonZeroU32;
 use zune_core::bytestream::{ZByteReaderTrait, ZReader};
 use zune_core::colorspace::ColorSpace;
 use zune_core::log::{error, trace, warn};
-use zune_core::options::DecoderOptions;
+use zune_core::options::{DecoderOptions, JpegScale};
 
 use crate::alloc_util::{
     try_extend_from_slice, try_push, try_resize_preserving, try_vec_filled, try_vec_from_slice,
@@ -567,6 +567,17 @@ impl McuDecodeOutput<'_, '_> {
         }
     }
 
+    /// Reduced planes that receive the decoded blocks instead of the full-size component
+    /// buffers.
+    #[cfg(feature = "scaled")]
+    pub(crate) fn scaled_mut(&mut self) -> Option<&mut crate::scaled::ScaledOutput> {
+        match self {
+            Self::Scaled(scaled) => Some(scaled),
+            Self::Scanlines(sink) => sink.scaled.as_deref_mut(),
+            Self::Pixels(_) | Self::RawPlanes(_) => None
+        }
+    }
+
     pub(crate) const fn requested_output_stripe(&self) -> Option<usize> {
         match self {
             Self::RawPlanes(sink) => sink.requested_stripe,
@@ -602,7 +613,9 @@ pub(crate) struct ConvertedScanlineSink<'pixels> {
     pub(crate) stride:           usize,
     pub(crate) requested_stripe: usize,
     pub(crate) rows_written:     usize,
-    pub(crate) source_complete:  bool
+    pub(crate) source_complete:  bool,
+    #[cfg(feature = "scaled")]
+    pub(crate) scaled:           Option<&'pixels mut crate::scaled::ScaledOutput>
 }
 
 /// Caller-provided raw planar buffers for one decode call.
@@ -722,7 +735,12 @@ struct ScanlineState {
     staged_rows:     usize,
     staging:         Vec<u8>,
     source_complete: bool,
-    entropy_tables:  Option<Box<EntropyTables>>
+    entropy_tables:  Option<Box<EntropyTables>>,
+    /// Reduced size requested by the session, or `None` for full-size rows.
+    scale:           Option<JpegScale>,
+    /// Planes of the current MCU stripe of a reduced session, set once it starts.
+    #[cfg(feature = "scaled")]
+    scaled:          Option<Box<crate::scaled::ScaledOutput>>
 }
 
 impl Default for ScanlineState {
@@ -736,7 +754,10 @@ impl Default for ScanlineState {
             staged_rows:     0,
             staging:         Vec::new(),
             source_complete: false,
-            entropy_tables:  None
+            entropy_tables:  None,
+            scale:           None,
+            #[cfg(feature = "scaled")]
+            scaled:          None
         }
     }
 }
@@ -800,9 +821,10 @@ pub struct RawDecodeSession<'decoder, T> {
 /// through this API. They return [`ScanlineReadStatus::NeedMoreInput`] until
 /// all coefficients needed for stable final rows are available. Progressive
 /// preview reporting on [`JpegDecoder`] remains a separate full-frame API.
-/// Output dimensions always match the JPEG frame dimensions. This API does not
-/// provide libjpeg's scaled-IDCT or horizontal crop operations; callers must
-/// perform scaling or cropping after row conversion.
+/// Output dimensions match the JPEG frame dimensions, or the reduced dimensions
+/// for a session from `JpegDecoder::scaled_scanline_output`. This API does not
+/// provide libjpeg's horizontal crop operation; callers must crop after row
+/// conversion.
 pub struct ScanlineDecodeSession<'decoder, T> {
     decoder: &'decoder mut JpegDecoder<T>,
     previous_incremental_mode: bool,
@@ -844,6 +866,11 @@ where
                         "converted scanline output does not support DNL images"
                     ));
                 }
+                #[cfg(feature = "scaled")]
+                if let Some(scale) = self.decoder.scanline_state.scale {
+                    self.decoder.scanline_state.scaled =
+                        Some(self.decoder.scaled_stripe_output(scale)?);
+                }
                 self.decoder.scanline_state.started = true;
                 Ok(ScanlineStatus::Ready)
             }
@@ -864,7 +891,7 @@ where
         if !self.decoder.scanline_state.started {
             return None;
         }
-        usize::from(self.decoder.width()).checked_mul(
+        self.frame_dimensions()?.0.checked_mul(
             self.decoder
                 .options
                 .jpeg_get_out_colorspace()
@@ -878,7 +905,23 @@ where
         if !self.decoder.scanline_state.started || self.decoder.expects_dnl {
             return None;
         }
-        Some(usize::from(self.decoder.height()))
+        self.frame_dimensions().map(|(_, height)| height)
+    }
+
+    /// Width and height of the rows produced by a started session.
+    fn frame_dimensions(&self) -> Option<(usize, usize)> {
+        #[cfg(feature = "scaled")]
+        if let Some(scale) = self.decoder.scanline_state.scale {
+            return self.decoder.scaled_dimensions(scale);
+        }
+        self.decoder.dimensions()
+    }
+
+    /// [`Self::output_height`] of a session that has started.
+    fn started_height(&self) -> Result<usize, DecodeErrors> {
+        self.output_height().ok_or(DecodeErrors::FormatStatic(
+            "converted output height is unknown"
+        ))
     }
 
     /// Read as many converted rows as fit in `output` using `stride` bytes per row.
@@ -917,7 +960,7 @@ where
             return Err(DecodeErrors::TooSmallOutput(stride, output.len()));
         }
         let capacity = output.len() / stride;
-        let height = usize::from(self.decoder.height());
+        let height = self.started_height()?;
         if self.decoder.scanline_state.output_scanline >= height {
             return Ok(ScanlineReadStatus::Complete);
         }
@@ -998,7 +1041,7 @@ where
         if rows == 0 {
             return Ok(ScanlineReadStatus::RowsProcessed { rows: 0 });
         }
-        let height = usize::from(self.decoder.height());
+        let height = self.started_height()?;
         if self.decoder.scanline_state.output_scanline >= height {
             return Ok(ScanlineReadStatus::Complete);
         }
@@ -1056,7 +1099,7 @@ where
         if self.decoder.scanline_state.phase == ScanlinePhase::Complete {
             return Ok(ScanlineStatus::Complete);
         }
-        let height = usize::from(self.decoder.height());
+        let height = self.started_height()?;
         while self.decoder.scanline_state.output_scanline < height {
             match self.skip_scanlines(height - self.decoder.scanline_state.output_scanline)? {
                 ScanlineReadStatus::RowsProcessed { .. } => {}
@@ -1108,6 +1151,10 @@ where
     }
 
     fn max_scanline_stripe_rows(&self) -> Result<usize, DecodeErrors> {
+        #[cfg(feature = "scaled")]
+        if let Some(scaled) = &self.decoder.scanline_state.scaled {
+            return Ok(scaled.max_rows_per_stripe());
+        }
         let max_v = self
             .decoder
             .components
@@ -1127,47 +1174,45 @@ where
     fn decode_scanline_stripe(
         &mut self, pixels: &mut [u8], stride: usize
     ) -> Result<ScanlineReadStatus, DecodeErrors> {
-        let prepared = if self.decoder.scanline_state.phase == ScanlinePhase::Start {
+        let render_buffered = self.decoder.scanline_state.phase == ScanlinePhase::BufferedRows
+            && self.decoder.scanline_state.source_complete;
+        if !render_buffered {
             self.decoder.prepare_for_scan_decode()?;
+        }
+        if self.decoder.scanline_state.phase == ScanlinePhase::Start {
             let buffered = self.decoder.must_buffer_all_coefficients();
             self.decoder.scanline_state.phase = if buffered {
                 ScanlinePhase::BufferedRows
             } else {
                 ScanlinePhase::StreamingBaseline
             };
-            true
-        } else {
-            false
-        };
+        }
+        #[cfg(feature = "arith")]
+        if self.decoder.scanline_state.phase == ScanlinePhase::StreamingBaseline {
+            self.restore_arithmetic_context()?;
+        }
         let requested_stripe = self.decoder.scanline_state.next_mcu_stripe;
+        #[cfg(feature = "scaled")]
+        let mut scaled = self.decoder.scanline_state.scaled.take();
+        #[cfg(feature = "scaled")]
+        if let Some(scaled) = &mut scaled {
+            scaled.begin_stripe(requested_stripe);
+        }
         let sink = ConvertedScanlineSink {
             pixels,
             stride,
             requested_stripe,
             rows_written: 0,
-            source_complete: false
+            source_complete: false,
+            #[cfg(feature = "scaled")]
+            scaled: scaled.as_deref_mut()
         };
         let mut output = McuDecodeOutput::Scanlines(sink);
 
-        let decode_result = match self.decoder.scanline_state.phase {
-            ScanlinePhase::StreamingBaseline => {
-                if !prepared {
-                    self.decoder.prepare_for_scan_decode()?;
-                }
-                #[cfg(feature = "arith")]
-                self.restore_arithmetic_context()?;
-                self.decoder.decode_mcu_output(&mut output)
-            }
-            ScanlinePhase::BufferedRows if self.decoder.scanline_state.source_complete => {
-                self.decoder.render_buffered_output_stripe(&mut output)
-            }
-            ScanlinePhase::BufferedRows => {
-                if !prepared {
-                    self.decoder.prepare_for_scan_decode()?;
-                }
-                self.decoder.decode_mcu_output(&mut output)
-            }
-            ScanlinePhase::Start | ScanlinePhase::Complete => unreachable!()
+        let decode_result = if render_buffered {
+            self.decoder.render_buffered_output_stripe(&mut output)
+        } else {
+            self.decoder.decode_mcu_output(&mut output)
         };
 
         let (rows_written, source_complete) = match output {
@@ -1176,6 +1221,10 @@ where
             #[cfg(feature = "scaled")]
             McuDecodeOutput::Scaled(_) => unreachable!()
         };
+        #[cfg(feature = "scaled")]
+        {
+            self.decoder.scanline_state.scaled = scaled;
+        }
         if let Err(error) = decode_result {
             if error.is_recoverable_eof() {
                 return Ok(ScanlineReadStatus::NeedMoreInput);
@@ -1183,7 +1232,8 @@ where
             return Err(error);
         }
 
-        let remaining = usize::from(self.decoder.height())
+        let remaining = self
+            .started_height()?
             .saturating_sub(self.decoder.scanline_state.output_scanline);
         let rows_written = rows_written.min(remaining);
         self.decoder.scanline_state.next_mcu_stripe += 1;
@@ -2697,11 +2747,21 @@ where
     /// Recreating a session after input suspension preserves decoder-owned
     /// scanline state.
     pub fn scanline_output(&mut self) -> ScanlineDecodeSession<'_, T> {
+        self.scanline_session(None)
+    }
+
+    /// Begin or continue a scanline session of the full-size or the reduced image.
+    pub(crate) fn scanline_session(
+        &mut self, scale: Option<JpegScale>
+    ) -> ScanlineDecodeSession<'_, T> {
         self.abort_scaled_sequence();
         self.abort_raw_pull_sequence();
-        if self.scanline_state.phase == ScanlinePhase::Complete {
+        if self.scanline_state.phase == ScanlinePhase::Complete
+            || self.scanline_state.scale != scale
+        {
             self.abort_scanline_sequence();
         }
+        self.scanline_state.scale = scale;
         if !self.scanline_state.started {
             self.clear_scan_checkpoints();
         }
@@ -4021,6 +4081,31 @@ where
         } else {
             self.decode_mcu_ycbcr_baseline::<BitStreamHuffman>(output)
         }
+    }
+
+    /// Write the packed rows that MCU stripe `stripe` completes to a scanline session.
+    pub(crate) fn post_process_scanlines(
+        &mut self, sink: &mut ConvertedScanlineSink<'_>, stripe: usize, mcu_height: usize,
+        width: usize, padded_width: usize, upsampler_scratch_space: &mut [i16]
+    ) -> Result<(), DecodeErrors> {
+        #[cfg(feature = "scaled")]
+        if let Some(scaled) = sink.scaled.as_deref() {
+            sink.rows_written = scaled.pack_stripe(self, stripe, sink.pixels, sink.stride)?;
+            return Ok(());
+        }
+        let mut stripe_written = 0;
+        self.post_process(
+            sink.pixels,
+            sink.stride,
+            stripe,
+            mcu_height,
+            width,
+            padded_width,
+            &mut stripe_written,
+            upsampler_scratch_space
+        )?;
+        sink.rows_written = stripe_written / sink.stride;
+        Ok(())
     }
 
     fn must_buffer_all_coefficients(&self) -> bool {

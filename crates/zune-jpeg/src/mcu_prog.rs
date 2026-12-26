@@ -1610,7 +1610,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 let mcu_x = component.width_stride / 8;
 
                 #[cfg(feature = "scaled")]
-                if let McuDecodeOutput::Scaled(scaled) = output {
+                if let Some(scaled) = output.scaled_mut() {
                     render_progressive_scaled_component(
                         scaled,
                         position,
@@ -1689,18 +1689,14 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                     self.copy_raw_planes_for_mcu_stripe(i, raw_planes)?;
                 }
                 McuDecodeOutput::Scanlines(scanlines) => {
-                    let mut stripe_written = 0;
-                    self.post_process(
-                        scanlines.pixels,
-                        scanlines.stride,
+                    self.post_process_scanlines(
+                        scanlines,
                         i,
                         mcu_height,
                         width,
                         padded_width,
-                        &mut stripe_written,
                         upsampler_scratch_space
                     )?;
-                    scanlines.rows_written = stripe_written / scanlines.stride;
                 }
             }
         }
