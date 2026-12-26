@@ -279,7 +279,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         }
         // Reduced output has its own post processor, which takes one row of MCUs at a time.
         #[cfg(feature = "scaled")]
-        let is_scaled = matches!(output, McuDecodeOutput::Scaled(_));
+        let is_scaled = output.scaled_mut().is_some();
         #[cfg(not(feature = "scaled"))]
         let is_scaled = false;
         if self.is_interleaved
@@ -624,10 +624,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                         progressive: &mut *progressive_mcus,
                         is_last_row: i + 1 >= scan_mcu_height,
                         #[cfg(feature = "scaled")]
-                        scaled: match output {
-                            McuDecodeOutput::Scaled(scaled) => Some(&mut **scaled),
-                            _ => None,
-                        },
+                        scaled: output.scaled_mut(),
                     };
                     if all_components_in_first_scan {
                         self.decode_mcu_width::<false, B>(&mut mcu_width_context)
@@ -871,18 +868,14 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                                     "converted scanline output advanced out of sequence"
                                 ));
                             }
-                            let mut stripe_written = 0;
-                            self.post_process(
-                                scanlines.pixels,
-                                scanlines.stride,
+                            self.post_process_scanlines(
+                                scanlines,
                                 i,
                                 mcu_height,
                                 width,
                                 padded_width,
-                                &mut stripe_written,
                                 upsampler_scratch_space,
                             )?;
-                            scanlines.rows_written = stripe_written / scanlines.stride;
                         }
                     }
                     if pull_row_ready && !final_pull_row {
@@ -1373,7 +1366,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                         )?;
                         coefficients.copy_from_slice(source);
                         #[cfg(feature = "scaled")]
-                        if let McuDecodeOutput::Scaled(scaled) = output {
+                        if let Some(scaled) = output.scaled_mut() {
                             scaled.write_block(
                                 position,
                                 col,
@@ -1411,18 +1404,14 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                     self.copy_raw_planes_for_mcu_stripe(i, raw_planes)?;
                 }
                 McuDecodeOutput::Scanlines(scanlines) => {
-                    let mut stripe_written = 0;
-                    self.post_process(
-                        scanlines.pixels,
-                        scanlines.stride,
+                    self.post_process_scanlines(
+                        scanlines,
                         i,
                         mcu_height,
                         width,
                         padded_width,
-                        &mut stripe_written,
                         &mut upsampler_scratch_space
                     )?;
-                    scanlines.rows_written = stripe_written / scanlines.stride;
                 }
             }
         }

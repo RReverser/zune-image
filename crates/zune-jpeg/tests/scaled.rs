@@ -6,10 +6,13 @@
  * You can redistribute it or modify it under terms of the MIT, Apache License or Zlib license
  */
 
+use std::cell::Cell;
+use std::io::{BufRead, Read, Seek, SeekFrom};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use zune_core::bytestream::ZCursor;
+use zune_core::bytestream::{ZByteReaderTrait, ZCursor};
 use zune_core::colorspace::ColorSpace;
 use zune_core::options::DecoderOptions;
 use zune_jpeg::errors::DecodeErrors;
@@ -267,6 +270,263 @@ fn scaled_grayscale_of_vertically_sampled_image_is_its_luma() {
         .map(|pixel| pixel[0])
         .collect();
     assert!(decode(ColorSpace::Luma) == luma);
+}
+
+/// Reader of the first `visible` bytes of `data`, a number that the test grows.
+struct GrowingReader<'a> {
+    data:     &'a [u8],
+    visible:  Rc<Cell<usize>>,
+    position: usize
+}
+
+impl Read for GrowingReader<'_> {
+    fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize> {
+        let count = self.fill_buf()?.read(output)?;
+        self.consume(count);
+        Ok(count)
+    }
+}
+
+impl BufRead for GrowingReader<'_> {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        let visible = self.visible.get();
+        Ok(&self.data[self.position.min(visible)..visible])
+    }
+
+    fn consume(&mut self, amount: usize) {
+        self.position += amount;
+    }
+}
+
+impl Seek for GrowingReader<'_> {
+    fn seek(&mut self, position: SeekFrom) -> std::io::Result<u64> {
+        let mut cursor = std::io::Cursor::new(&self.data[..self.visible.get()]);
+        cursor.set_position(self.position as u64);
+        let position = cursor.seek(position)?;
+        self.position = position as usize;
+        Ok(position)
+    }
+}
+
+/// Read every row of a reduced scanline session,`rows` at a time with padded rows.
+fn read_scaled_scanlines<T: ZByteReaderTrait>(
+    decoder: &mut JpegDecoder<T>, scale: JpegScale, rows: usize
+) -> Vec<u8> {
+    const PADDING: usize = 5;
+    let mut session = decoder.scaled_scanline_output(scale);
+    assert_eq!(session.start().unwrap(), ScanlineStatus::Ready);
+    let row_bytes = session.output_row_bytes().unwrap();
+    let stride = row_bytes + PADDING;
+    let mut chunk = vec![0xa5; rows * stride];
+    let mut pixels = Vec::new();
+    loop {
+        match session.read_scanlines(&mut chunk, stride).unwrap() {
+            ScanlineReadStatus::RowsProcessed { rows } => {
+                for row in chunk.chunks_exact(stride).take(rows) {
+                    pixels.extend_from_slice(&row[..row_bytes]);
+                    assert_eq!(&row[row_bytes..], &[0xa5; PADDING]);
+                }
+            }
+            ScanlineReadStatus::Complete => break,
+            status => panic!("complete input returned {status:?}")
+        }
+    }
+    assert_eq!(pixels.len(), session.output_height().unwrap() * row_bytes);
+    assert_eq!(session.finish().unwrap(), ScanlineStatus::Complete);
+    pixels
+}
+
+#[test]
+fn scaled_scanlines_match_whole_frame() {
+    let fixtures: [(&str, &[u8]); 14] = [
+        (
+            "baseline 4:2:0",
+            include_bytes!("../../../test-images/jpeg/2029.jpg")
+        ),
+        (
+            "narrow 4:2:0",
+            include_bytes!("../../../test-images/jpeg/fancy_narrow_420_4x67.jpg")
+        ),
+        (
+            "narrow 4:2:2",
+            include_bytes!("../../../test-images/jpeg/fancy_narrow_422_4x3.jpg")
+        ),
+        (
+            "restarts across rows",
+            include_bytes!("../../../test-images/jpeg/restart_cross_row_128x128.jpg")
+        ),
+        (
+            "baseline 4:4:0",
+            include_bytes!("../../../test-images/jpeg/medium_vertical_samp_2500x1786.jpg")
+        ),
+        ("CMYK", include_bytes!("../../../test-images/jpeg/cymk.jpg")),
+        (
+            "mixed sampling",
+            include_bytes!("../../../test-images/jpeg/issue_482_mixed_sampling.jpg")
+        ),
+        (
+            "multi-scan 4:2:0",
+            include_bytes!("../../../test-images/jpeg/non_interleaved_420_64x64.jpg")
+        ),
+        (
+            "multi-scan 4:4:0",
+            include_bytes!("../../../test-images/jpeg/non_interleaved_440_64x64.jpg")
+        ),
+        (
+            "progressive 4:2:0",
+            include_bytes!("../../../test-images/jpeg/progressive_restart_420.jpg")
+        ),
+        (
+            "progressive 4:2:2",
+            include_bytes!("../../../test-images/jpeg/progressive_422_65x67.jpg")
+        ),
+        (
+            "progressive 4:4:0",
+            include_bytes!("../../../test-images/jpeg/progressive_440_65x65.jpg")
+        ),
+        (
+            "progressive 4:4:4",
+            include_bytes!("../../../test-images/jpeg/progressive_444_65x67.jpg")
+        ),
+        (
+            "sampled grayscale",
+            include_bytes!("../../../test-images/jpeg/down_sampled_grayscale_prog.jpg")
+        )
+    ];
+    std::thread::scope(|scope| {
+        for (name, data) in fixtures {
+            scope.spawn(move || assert_scaled_scanlines_match_whole_frame(name, data));
+        }
+    });
+}
+
+fn assert_scaled_scanlines_match_whole_frame(name: &str, data: &[u8]) {
+    for colorspace in [ColorSpace::RGB, ColorSpace::Luma] {
+        let options = DecoderOptions::default().jpeg_set_out_colorspace(colorspace);
+        for scale in SCALES {
+            let mut decoder = JpegDecoder::new_with_options(ZCursor::new(data), options);
+            decoder.decode_headers().unwrap();
+            if colorspace == ColorSpace::Luma
+                && decoder.input_colorspace() == Some(ColorSpace::CMYK)
+            {
+                // The decoder has no conversion from CMYK to grayscale.
+                continue;
+            }
+            let mut expected = vec![0; decoder.scaled_output_buffer_size(scale).unwrap()];
+            decoder.decode_scaled_into(scale, &mut expected).unwrap();
+            // One row at a time goes through the staging buffer, and many rows are
+            // converted straight into the caller's.
+            for rows in [1, 100] {
+                let actual = read_scaled_scanlines(&mut decoder, scale, rows);
+                assert!(
+                    actual == expected,
+                    "{name}, {colorspace:?}, {scale:?}, {rows} rows per read"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn scaled_scanlines_resume_after_growing_input() {
+    let fixtures: [&[u8]; 2] = [
+        include_bytes!("../../../test-images/jpeg/2029.jpg"),
+        include_bytes!("../../../test-images/jpeg/progressive_restart_420.jpg")
+    ];
+    let scale = JpegScale::Quarter;
+    for data in fixtures {
+        let mut reference = JpegDecoder::new(ZCursor::new(data));
+        reference.decode_headers().unwrap();
+        let mut expected = vec![0; reference.scaled_output_buffer_size(scale).unwrap()];
+        reference.decode_scaled_into(scale, &mut expected).unwrap();
+
+        let visible = Rc::new(Cell::new(0));
+        let reader = GrowingReader {
+            data,
+            visible: Rc::clone(&visible),
+            position: 0
+        };
+        let mut decoder = JpegDecoder::new(reader);
+        let mut pixels = Vec::new();
+        let mut suspensions = 0;
+        loop {
+            // A new session per read also checks that the decoder keeps the sequence.
+            let mut session = decoder.scaled_scanline_output(scale);
+            let mut row = vec![0; session.output_row_bytes().unwrap_or(4096)];
+            match session.read_scanlines(&mut row, session.output_row_bytes().unwrap_or(4096)) {
+                Ok(ScanlineReadStatus::RowsProcessed { .. }) => {
+                    row.truncate(session.output_row_bytes().unwrap());
+                    pixels.extend_from_slice(&row);
+                }
+                Ok(ScanlineReadStatus::NeedMoreInput) => {
+                    assert!(visible.get() < data.len(), "complete input was not enough");
+                    suspensions += 1;
+                    visible.set((visible.get() + 997).min(data.len()));
+                }
+                Ok(ScanlineReadStatus::Complete) => break,
+                result => panic!("unexpected result {result:?}")
+            }
+        }
+        assert!(suspensions > 1);
+        assert!(pixels == expected);
+    }
+}
+
+#[test]
+fn full_size_and_scaled_scanline_sessions_do_not_share_rows() {
+    let data = include_bytes!("../../../test-images/jpeg/2029.jpg").as_slice();
+    let mut decoder = JpegDecoder::new(ZCursor::new(data));
+    let full = decoder.decode().unwrap();
+    let half = read_scaled_scanlines(&mut decoder, JpegScale::Half, 1);
+    for scale in [None, Some(JpegScale::Quarter), Some(JpegScale::Half)] {
+        // Leave a session of another size unfinished.
+        let mut row = vec![0; 388 * 3];
+        let status = match scale {
+            None => decoder.scanline_output().read_scanlines(&mut row, 388 * 3),
+            Some(scale) => decoder
+                .scaled_scanline_output(scale)
+                .read_scanlines(&mut row, 388 * 3)
+        };
+        assert_eq!(
+            status.unwrap(),
+            ScanlineReadStatus::RowsProcessed { rows: 1 }
+        );
+        if scale == Some(JpegScale::Half) {
+            assert_eq!(decoder.decode().unwrap(), full);
+        }
+        assert_eq!(
+            read_scaled_scanlines(&mut decoder, JpegScale::Half, 1),
+            half
+        );
+    }
+}
+
+#[test]
+fn scaled_scanline_cancellation_keeps_every_row() {
+    let data = include_bytes!("../../../test-images/jpeg/2029.jpg").as_slice();
+    let scale = JpegScale::Half;
+    let mut decoder = JpegDecoder::new(ZCursor::new(data));
+    let expected = read_scaled_scanlines(&mut decoder, scale, 1);
+    decoder.set_cancel_interval(1);
+    let polls = Arc::new(AtomicUsize::new(0));
+    decoder.set_cancel(move || polls.fetch_add(1, Ordering::Relaxed) % 7 == 6);
+    let mut pixels = Vec::new();
+    let mut cancellations = 0;
+    let mut row = vec![0; 194 * 3];
+    loop {
+        let stride = row.len();
+        match decoder
+            .scaled_scanline_output(scale)
+            .read_scanlines(&mut row, stride)
+        {
+            Ok(ScanlineReadStatus::RowsProcessed { .. }) => pixels.extend_from_slice(&row),
+            Ok(ScanlineReadStatus::Complete) => break,
+            Err(DecodeErrors::Cancelled) => cancellations += 1,
+            result => panic!("unexpected result {result:?}")
+        }
+    }
+    assert!(cancellations > 1);
+    assert!(pixels == expected);
 }
 
 #[test]
