@@ -497,7 +497,13 @@ impl ScaledOutput {
             if cancel.as_deref_mut().is_some_and(Debounced::is_cancelled) {
                 return Err(DecodeErrors::Cancelled);
             }
-            for (plane, samples) in self.planes.iter().zip(rows.iter_mut()) {
+            // The scan decodes no samples of a component that the output does not need.
+            for ((plane, component), samples) in
+                self.planes.iter().zip(&decoder.components).zip(rows.iter_mut())
+            {
+                if !component.needed {
+                    continue;
+                }
                 plane.fill_row(y, &mut samples[..self.width]);
                 let edge = samples[self.width - 1];
                 samples[self.width..].fill(edge);
