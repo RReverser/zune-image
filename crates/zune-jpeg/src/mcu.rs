@@ -277,7 +277,13 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 (self.info.height as usize).div_ceil(8)
             };
         }
+        // Reduced output has its own post processor, which takes one row of MCUs at a time.
+        #[cfg(feature = "scaled")]
+        let is_scaled = matches!(output, McuDecodeOutput::Scaled(_));
+        #[cfg(not(feature = "scaled"))]
+        let is_scaled = false;
         if self.is_interleaved
+            && !is_scaled
             && self.input_colorspace.num_components() > 1
             && self.options.jpeg_get_out_colorspace().num_components() == 1
             && (self.info.sample_ratio == SampleRatios::V

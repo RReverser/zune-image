@@ -251,6 +251,25 @@ fn scaled_output_preserves_geometry_and_replays_across_output_modes() {
 }
 
 #[test]
+fn scaled_grayscale_of_vertically_sampled_image_is_its_luma() {
+    let data =
+        include_bytes!("../../../test-images/jpeg/medium_vertical_samp_2500x1786.jpg").as_slice();
+    let decode = |colorspace| {
+        let options = DecoderOptions::default()
+            .jpeg_set_scale(JpegScale::Half)
+            .jpeg_set_out_colorspace(colorspace);
+        JpegDecoder::new_with_options(ZCursor::new(data), options)
+            .decode()
+            .unwrap()
+    };
+    let luma: Vec<u8> = decode(ColorSpace::YCbCr)
+        .chunks_exact(3)
+        .map(|pixel| pixel[0])
+        .collect();
+    assert!(decode(ColorSpace::Luma) == luma);
+}
+
+#[test]
 fn scaled_option_changes_invalidate_cached_output() {
     let data = include_bytes!("../../../test-images/jpeg/progressive_restart_420.jpg");
     let mut decoder = JpegDecoder::new(ZCursor::new(data.as_slice()));
